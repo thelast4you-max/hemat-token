@@ -159,6 +159,14 @@ var (
 	}
 )
 
+// errRootUnindexable is returned by getOrCreate when the resolved index root is
+// one Lumen must never index — the user's home directory, a filesystem/system
+// root, or a directory whose .lumenignore declares everything ignored (see
+// merkle.IsRootUnindexable). Handlers detect it with errors.Is and degrade
+// gracefully (a no-results answer steering to grep) instead of surfacing a tool
+// error that looks like a malfunction.
+var errRootUnindexable = errors.New("root is not indexable")
+
 type cacheEntry struct {
 	idx           *index.Indexer
 	effectiveRoot string
@@ -396,13 +404,8 @@ func (ic *indexerCache) findEffectiveRoot(path string, model ...string) string {
 			}
 		}
 
-		if !pathCrossesSkipDir(candidate, path) {
-			if _, ok := ic.cacheGet(candidate, modelName); ok {
-				return candidate
-			}
-			if _, err := os.Stat(ic.dbPath(candidate, modelName)); err == nil {
-				return candidate
-			}
+		if !pathCrossesSkipDir(candidate, path) && ic.hasIndex(candidate, modelName) && checkIndexRoot(candidate) == nil {
+			return candidate
 		}
 		parent := filepath.Dir(candidate)
 		if parent == candidate {
@@ -454,6 +457,48 @@ func (ic *indexerCache) hasIndex(projectPath string, model ...string) bool {
 	return err == nil
 }
 
+// checkIndexRoot applies the CLI root policy to the actual directory, including
+// relative MCP paths and roots previously accepted by the cache.
+func checkIndexRoot(root string) error {
+	absoluteRoot, err := filepath.Abs(root)
+	if err != nil {
+		return fmt.Errorf("resolve index root: %w", err)
+	}
+	if unindexable, reason := merkle.IsRootUnindexable(absoluteRoot); unindexable {
+		return fmt.Errorf("%w: %s (%s)", errRootUnindexable, absoluteRoot, reason)
+	}
+	return nil
+}
+
+// checkIndexScope checks the directory and its current Git worktree root.
+// Use .git markers so cached requests see Git boundaries created after the
+// first lookup without launching a Git subprocess on every request.
+func checkIndexScope(root string) error {
+	if err := checkIndexRoot(root); err != nil {
+		return err
+	}
+	path, err := filepath.Abs(root)
+	if err != nil {
+		return fmt.Errorf("resolve index root: %w", err)
+	}
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		path = resolved
+	}
+	for {
+		if git.IsGitRoot(path) {
+			if path != root {
+				return checkIndexRoot(path)
+			}
+			return nil
+		}
+		parent := filepath.Dir(path)
+		if parent == path {
+			return nil
+		}
+		path = parent
+	}
+}
+
 // getOrCreate returns an existing Indexer for the given project path (or a
 // parent index if one exists), along with the effective root directory used by
 // the indexer, and a non-empty seedWarning if seeding from a sibling worktree
@@ -469,11 +514,21 @@ func (ic *indexerCache) getOrCreate(projectPath string, preferredRoot string, mo
 		modelName = model[0]
 	}
 
+	// Validate the request before selecting or reusing an index. An explicit
+	// working directory can point at a different repository, and the user's
+	// repository may have changed since an alias was cached.
+	if err := checkIndexScope(projectPath); err != nil {
+		return nil, projectPath, "", err
+	}
+
 	// Fast path: read lock for already-cached indexers.
 	ic.mu.RLock()
 	if ic.cache != nil {
 		if entry, ok := ic.cacheGet(projectPath, modelName); ok {
 			ic.mu.RUnlock()
+			if err := checkIndexScope(entry.effectiveRoot); err != nil {
+				return nil, entry.effectiveRoot, "", err
+			}
 			ic.logger().Debug("indexer cache hit",
 				"project_path", projectPath,
 				"effective_root", entry.effectiveRoot,
@@ -493,6 +548,9 @@ func (ic *indexerCache) getOrCreate(projectPath string, preferredRoot string, mo
 	}
 	// Double-check: another goroutine may have created it while we waited.
 	if entry, ok := ic.cacheGet(projectPath, modelName); ok {
+		if err := checkIndexScope(entry.effectiveRoot); err != nil {
+			return nil, entry.effectiveRoot, "", err
+		}
 		return entry.idx, entry.effectiveRoot, "", nil
 	}
 
@@ -509,12 +567,12 @@ func (ic *indexerCache) getOrCreate(projectPath string, preferredRoot string, mo
 		// making every first search prohibitively slow. Once an index exists at
 		// the preferred root, subsequent searches reuse it and benefit from the
 		// shared project-wide index.
-		if _, err := os.Stat(ic.dbPath(clean, modelName)); err == nil {
+		if _, err := os.Stat(ic.dbPath(clean, modelName)); err == nil && checkIndexRoot(clean) == nil {
 			effectiveRoot = clean
 		} else {
 			effectiveRoot = ic.findEffectiveRoot(projectPath, modelName)
 		}
-	} else if git.IsWorktree(projectPath) && preferredRoot != "" && ic.hasIndex(preferredRoot, modelName) {
+	} else if git.IsWorktree(projectPath) && preferredRoot != "" && ic.hasIndex(preferredRoot, modelName) && checkIndexRoot(preferredRoot) == nil {
 		// projectPath is a worktree but the parent project (preferredRoot) is
 		// already indexed — reuse the parent index instead of creating a new
 		// one. This handles the case where a search path points into an
@@ -522,6 +580,10 @@ func (ic *indexerCache) getOrCreate(projectPath string, preferredRoot string, mo
 		effectiveRoot = filepath.Clean(preferredRoot)
 	} else {
 		effectiveRoot = ic.findEffectiveRoot(projectPath, modelName)
+	}
+
+	if err := checkIndexScope(effectiveRoot); err != nil {
+		return nil, effectiveRoot, "", err
 	}
 
 	// If a parent index is already cached, alias and return.
@@ -612,6 +674,16 @@ func (ic *indexerCache) handleSemanticSearch(ctx context.Context, req *mcp.CallT
 	modelName := ic.currentModel()
 	idx, effectiveRoot, seedWarning, err := ic.getOrCreate(input.Path, input.Cwd, modelName)
 	if err != nil {
+		if errors.Is(err, errRootUnindexable) {
+			// Not a project root Lumen indexes (home/system root, or ignored by
+			// a .lumenignore catch-all). Return an empty, informative result that
+			// steers the caller to grep rather than an error that reads as a
+			// broken tool.
+			text := fmt.Sprintf("No results: %v. Lumen does not index home or system roots — use grep/glob/find here.", err)
+			return &mcp.CallToolResult{
+				Content: []mcp.Content{&mcp.TextContent{Text: text}},
+			}, nil, nil
+		}
 		return nil, nil, fmt.Errorf("get indexer: %w", err)
 	}
 
@@ -1082,6 +1154,11 @@ func (ic *indexerCache) handleIndexStatus(_ context.Context, _ *mcp.CallToolRequ
 	modelName := ic.currentModel()
 	idx, effectiveRoot, _, err := ic.getOrCreate(input.Path, input.Cwd, modelName)
 	if err != nil {
+		if errors.Is(err, errRootUnindexable) {
+			return &mcp.CallToolResult{
+				Content: []mcp.Content{&mcp.TextContent{Text: fmt.Sprintf("Not indexable: %v", err)}},
+			}, nil, nil
+		}
 		return nil, nil, fmt.Errorf("get indexer: %w", err)
 	}
 

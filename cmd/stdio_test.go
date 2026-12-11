@@ -334,6 +334,258 @@ func TestIndexerCache_GetOrCreate_ReusesParentIndex(t *testing.T) {
 	}
 }
 
+func TestIndexerCache_GetOrCreate_RefusesUnindexableRoot(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", tmpDir)
+
+	projectDir := filepath.Join(tmpDir, "project")
+	if err := os.MkdirAll(projectDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A .lumenignore catch-all marks the directory un-indexable — the same
+	// signal IsRootUnindexable uses for home and system roots, but portable to
+	// a temp dir so the test does not depend on the machine's real $HOME.
+	if err := os.WriteFile(filepath.Join(projectDir, ".lumenignore"), []byte("**\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ic := &indexerCache{
+		embedder: &stubEmbedder{},
+		cfg:      newTestConfigService(t, 512),
+		log:      discardLog,
+	}
+
+	_, root, _, err := ic.getOrCreate(projectDir, "")
+	if !errors.Is(err, errRootUnindexable) {
+		t.Fatalf("expected errRootUnindexable for catch-all .lumenignore root, got: %v", err)
+	}
+	if root != projectDir {
+		t.Errorf("expected effectiveRoot=%s in error path, got %s", projectDir, root)
+	}
+
+	// A refused root must not be cached, so the guard fires on every call.
+	ic.mu.RLock()
+	_, cached := ic.cache[projectDir]
+	ic.mu.RUnlock()
+	if cached {
+		t.Error("refused root should not be cached")
+	}
+}
+
+func TestIndexerCache_GetOrCreate_RefusesRelativeHome(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	t.Chdir(home)
+	ic := &indexerCache{embedder: &stubEmbedder{}, cfg: newTestConfigService(t, 512), log: discardLog}
+
+	idx, _, _, err := ic.getOrCreate(".", "")
+	if idx != nil {
+		t.Cleanup(func() { _ = idx.Close() })
+	}
+	if !errors.Is(err, errRootUnindexable) {
+		t.Fatalf("getOrCreate(.) in home: got %v, want errRootUnindexable", err)
+	}
+}
+
+func TestIndexerCache_GetOrCreate_RefusesNewCatchAllOnCachedRoot(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	parent := t.TempDir()
+	child := filepath.Join(parent, "child")
+	if err := os.Mkdir(child, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ic := &indexerCache{embedder: &stubEmbedder{}, cfg: newTestConfigService(t, 512), log: discardLog}
+	idx, _, _, err := ic.getOrCreate(parent, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = idx.Close() })
+	if _, root, _, err := ic.getOrCreate(child, parent); err != nil || root != parent {
+		t.Fatalf("prime alias: root %q, error %v", root, err)
+	}
+
+	ignoreFile := filepath.Join(parent, ".lumenignore")
+	if err := os.WriteFile(ignoreFile, []byte("**\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{parent, child} {
+		if got, root, _, err := ic.getOrCreate(path, ""); got != nil || root != parent || !errors.Is(err, errRootUnindexable) {
+			t.Errorf("cached path %q: root %q, indexer %p, error %v", path, root, got, err)
+		}
+	}
+	if err := os.Remove(ignoreFile); err != nil {
+		t.Fatal(err)
+	}
+	if got, _, _, err := ic.getOrCreate(child, parent); got != idx || err != nil {
+		t.Errorf("after removing catch-all: indexer %p, want %p, error %v", got, idx, err)
+	}
+}
+
+func TestIndexerCache_GetOrCreate_SkipsExistingHomeIndex(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	ic := &indexerCache{embedder: &stubEmbedder{}, cfg: newTestConfigService(t, 512), log: discardLog}
+
+	dbPath := ic.dbPath(home, ic.currentModel())
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dbPath, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name      string
+		preferred string
+	}{
+		{"ancestor", ""},
+		{"preferred", home},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			project := filepath.Join(home, tc.name)
+			if err := os.Mkdir(project, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			idx, root, _, err := ic.getOrCreate(project, tc.preferred)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = idx.Close() })
+			if root != project {
+				t.Errorf("effective root: got %q, want project %q", root, project)
+			}
+		})
+	}
+}
+
+func TestIndexerCache_GetOrCreate_RefusesExcludedGitCollection(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	repo := t.TempDir()
+	if out, err := exec.Command("git", "init", repo).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v\n%s", err, out)
+	}
+	src := filepath.Join(repo, "src")
+	project := filepath.Join(src, "cached")
+	uncached := filepath.Join(src, "uncached")
+	for _, path := range []string{project, uncached} {
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ic := &indexerCache{embedder: &stubEmbedder{}, cfg: newTestConfigService(t, 512), log: discardLog}
+	repoIdx, _, _, err := ic.getOrCreate(repo, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repoIdx.Close() })
+	idx, root, _, err := ic.getOrCreate(project, "")
+	if err != nil || root != src {
+		t.Fatalf("prime nested index: root %q, error %v", root, err)
+	}
+	t.Cleanup(func() { _ = idx.Close() })
+
+	if err := os.WriteFile(filepath.Join(repo, ".lumenignore"), []byte("**\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{project, uncached} {
+		got, _, _, err := ic.getOrCreate(path, "")
+		if got != nil || !errors.Is(err, errRootUnindexable) {
+			t.Errorf("excluded Git collection for %q: indexer %p, error %v", path, got, err)
+		}
+	}
+}
+
+func TestIndexerCache_GetOrCreate_RefusesExcludedRequestedPath(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	parent := t.TempDir()
+	requested := filepath.Join(parent, "excluded")
+	if err := os.Mkdir(requested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ic := &indexerCache{embedder: &stubEmbedder{}, cfg: newTestConfigService(t, 512), log: discardLog}
+	idx, _, _, err := ic.getOrCreate(parent, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = idx.Close() })
+	if got, root, _, err := ic.getOrCreate(requested, parent); got != idx || root != parent || err != nil {
+		t.Fatalf("prime alias: indexer %p, root %q, error %v", got, root, err)
+	}
+	if err := os.WriteFile(filepath.Join(requested, ".lumenignore"), []byte("**\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if got, _, _, err := ic.getOrCreate(requested, parent); got != nil || !errors.Is(err, errRootUnindexable) {
+		t.Errorf("excluded requested alias: indexer %p, error %v", got, err)
+	}
+}
+
+func TestIndexerCache_GetOrCreate_RefusesExcludedRequestedRepo(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	external := t.TempDir()
+	repo := t.TempDir()
+	cached := filepath.Join(repo, "cached")
+	uncached := filepath.Join(repo, "uncached")
+	for _, path := range []string{cached, uncached} {
+		if err := os.Mkdir(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ic := &indexerCache{embedder: &stubEmbedder{}, cfg: newTestConfigService(t, 512), log: discardLog}
+	idx, _, _, err := ic.getOrCreate(external, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = idx.Close() })
+	if got, root, _, err := ic.getOrCreate(cached, external); got != idx || root != external || err != nil {
+		t.Fatalf("prime external alias: indexer %p, root %q, error %v", got, root, err)
+	}
+
+	// The requested repository can appear after the alias has been cached.
+	if out, err := exec.Command("git", "init", repo).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v\n%s", err, out)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".lumenignore"), []byte("**\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{cached, uncached} {
+		if got, _, _, err := ic.getOrCreate(path, external); got != nil || !errors.Is(err, errRootUnindexable) {
+			t.Errorf("excluded requested repository for %q: indexer %p, error %v", path, got, err)
+		}
+	}
+}
+
+func TestIndexerCache_GetOrCreate_CacheHitDoesNotRunGit(t *testing.T) {
+	if os.PathSeparator == '\\' {
+		t.Skip("uses a POSIX Git shim")
+	}
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	project := t.TempDir()
+	ic := &indexerCache{embedder: &stubEmbedder{}, cfg: newTestConfigService(t, 512), log: discardLog}
+	idx, _, _, err := ic.getOrCreate(project, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = idx.Close() })
+
+	bin := t.TempDir()
+	marker := filepath.Join(bin, "git-called")
+	t.Setenv("LUMEN_TEST_GIT_MARKER", marker)
+	t.Setenv("PATH", bin)
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte("#!/bin/sh\nprintf called > \"$LUMEN_TEST_GIT_MARKER\"\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got, _, _, err := ic.getOrCreate(project, ""); got != idx || err != nil {
+		t.Fatalf("cache hit: indexer %p, want %p, error %v", got, idx, err)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("cache hit should not invoke Git: marker stat returned %v", err)
+	}
+}
+
 func TestIndexerCache_GetOrCreate_FastPathEffectiveRoot(t *testing.T) {
 	// Regression: the fast path (second call to same path) must return the
 	// correct effectiveRoot (the parent), not the requested subdirectory path.
