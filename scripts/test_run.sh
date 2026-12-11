@@ -3,6 +3,9 @@
 # Runs entirely offline — no real HTTP calls are made.
 set -euo pipefail
 
+# Exercise only the plugin roots created by this suite.
+unset CLAUDE_PLUGIN_ROOT CURSOR_PLUGIN_ROOT PLUGIN_ROOT PLUGIN_DATA
+
 PASS=0
 FAIL=0
 
@@ -113,7 +116,7 @@ BIN_DIR="${TMP_DIR}/bin"
 mkdir -p "$BIN_DIR"
 
 # Simulate: only downloaded binary present → should pick lumen-os-arch
-touch "${BIN_DIR}/lumen-linux-amd64"
+printf '#!/usr/bin/env bash\nexit 0\n' > "${BIN_DIR}/lumen-linux-amd64"
 chmod +x "${BIN_DIR}/lumen-linux-amd64"
 
 FOUND=""
@@ -124,7 +127,7 @@ assert_eq "picks lumen-linux-amd64 when lumen absent" \
   "${BIN_DIR}/lumen-linux-amd64" "$FOUND"
 
 # Simulate: both present → local dev build wins
-touch "${BIN_DIR}/lumen"
+printf '#!/usr/bin/env bash\nexit 0\n' > "${BIN_DIR}/lumen"
 chmod +x "${BIN_DIR}/lumen"
 
 FOUND=""
@@ -181,17 +184,27 @@ echo "=== stdio download-on-first-run integration test ==="
   _FAKE_CURL_DIR="$(mktemp -d)"
   trap 'rm -rf "$_PLUGIN_ROOT" "$_PLUGIN_DATA" "$_FAKE_CURL_DIR"' EXIT
 
-  OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
-  ARCH_RAW="$(uname -m)"
-  case "$ARCH_RAW" in x86_64) ARCH="amd64" ;; aarch64) ARCH="arm64" ;; *) ARCH="$ARCH_RAW" ;; esac
-  _EXPECTED_BINARY="${_PLUGIN_DATA}/bin/lumen-${OS}-${ARCH}"
+  # Use a Windows ARM64 uname on every CI runner. The release is amd64-only.
+  cat > "${_FAKE_CURL_DIR}/uname" <<'UNAME'
+#!/usr/bin/env bash
+case "$1" in
+  -s) echo MINGW64_NT-10.0-ARM64 ;;
+  -m) echo aarch64 ;;
+esac
+UNAME
+  chmod +x "${_FAKE_CURL_DIR}/uname"
+  _EXPECTED_BINARY="${_PLUGIN_DATA}/bin/lumen-0.0.1-windows-amd64.exe"
 
   mkdir -p "${_PLUGIN_ROOT}/.codex-plugin"
   printf '{\n  "name": "lumen",\n  "version": "0.0.1"\n}\n' > "${_PLUGIN_ROOT}/.codex-plugin/plugin.json"
 
-  # Stub curl: write a minimal executable to the -o destination and succeed
+  # Accept only the published Windows asset URL for the pinned version.
   cat > "${_FAKE_CURL_DIR}/curl" <<'FAKECURL'
 #!/usr/bin/env bash
+case " $* " in
+  *" https://github.com/ory/lumen/releases/download/v0.0.1/lumen-0.0.1-windows-amd64.exe "*) ;;
+  *) exit 22 ;;
+esac
 while [ $# -gt 0 ]; do
   case "$1" in
     -o) mkdir -p "$(dirname "$2")"; printf '#!/usr/bin/env bash\nexit 0\n' > "$2"; chmod +x "$2"; shift 2 ;;
@@ -216,6 +229,115 @@ FAKECURL
     exit 1
   fi
   echo "  PASS: Codex plugin manifest resolves and download uses PLUGIN_DATA"
+
+  # Upgrade the plugin while keeping its persistent download directory.
+  printf '{\n  "name": "lumen",\n  "version": "0.0.2"\n}\n' > "${_PLUGIN_ROOT}/.codex-plugin/plugin.json"
+  sed 's/0\.0\.1/0.0.2/g; s/exit 0\\n/echo upgraded\\n/' "${_FAKE_CURL_DIR}/curl" > "${_FAKE_CURL_DIR}/curl-next"
+  mv -f "${_FAKE_CURL_DIR}/curl-next" "${_FAKE_CURL_DIR}/curl"
+  chmod +x "${_FAKE_CURL_DIR}/curl"
+  # Leave an old unversioned download as well as the 0.0.1 cache entry.
+  cp "$_EXPECTED_BINARY" "${_PLUGIN_DATA}/bin/lumen-windows-amd64.exe"
+  actual=$(PLUGIN_ROOT="${_PLUGIN_ROOT}" PLUGIN_DATA="${_PLUGIN_DATA}" \
+    PATH="${_FAKE_CURL_DIR}:${PATH}" bash "${_SCRIPT_DIR}/run" version) || exit 1
+  if [ "$actual" != upgraded ] || [ ! -x "${_PLUGIN_DATA}/bin/lumen-0.0.2-windows-amd64.exe" ]; then
+    echo "  FAIL: plugin upgrade should download and run the new release"
+    exit 1
+  fi
+
+  printf '%s\n' '#!/usr/bin/env bash' 'touch "$CURL_CALLED"' 'exit 22' > "${_FAKE_CURL_DIR}/curl"
+  actual=$(PLUGIN_ROOT="${_PLUGIN_ROOT}" PLUGIN_DATA="${_PLUGIN_DATA}" \
+    PATH="${_FAKE_CURL_DIR}:${PATH}" CURL_CALLED="${_FAKE_CURL_DIR}/called" \
+    bash "${_SCRIPT_DIR}/run" version) || exit 1
+  if [ "$actual" != upgraded ] || [ -e "${_FAKE_CURL_DIR}/called" ]; then
+    echo "  FAIL: matching cache should run without a download"
+    exit 1
+  fi
+  echo "  PASS: upgrade skips stale downloads and reuses the matching release"
+
+  # With a bundled Windows executable, the launcher must run it without curl,
+  # even when a writable cache already contains a binary for the same release.
+  mkdir -p "${_PLUGIN_ROOT}/bin"
+  printf '%s\n' '#!/usr/bin/env bash' 'echo "bundled:$1"' > "${_PLUGIN_ROOT}/bin/lumen-windows-amd64.exe"
+  chmod +x "${_PLUGIN_ROOT}/bin/lumen-windows-amd64.exe"
+  actual=$(PLUGIN_ROOT="${_PLUGIN_ROOT}" PLUGIN_DATA="${_PLUGIN_DATA}" \
+    PATH="${_FAKE_CURL_DIR}:${PATH}" CURL_CALLED="${_FAKE_CURL_DIR}/called" \
+    bash "${_SCRIPT_DIR}/run" version) || exit 1
+  if [ "$actual" != "bundled:version" ] || [ -e "${_FAKE_CURL_DIR}/called" ]; then
+    echo "  FAIL: bundled Windows executable should receive version without a download"
+    exit 1
+  fi
+  echo "  PASS: real launcher runs bundled Windows executable ahead of cached binary"
+
+  rm "${_PLUGIN_ROOT}/bin/lumen-windows-amd64.exe"
+  printf '{\n  "version": "0.0.3"\n}\n' > "${_PLUGIN_ROOT}/.codex-plugin/plugin.json"
+  # The requested release is unavailable. Resolve 0.0.2, which is already
+  # cached from the upgrade above, and run it offline on the next launch.
+  cat > "${_FAKE_CURL_DIR}/curl" <<'FALLBACKCURL'
+#!/usr/bin/env bash
+case " $* " in
+  *" https://api.github.com/repos/ory/lumen/releases/latest "*) echo '{"tag_name":"v0.0.2"}' ;;
+  *) exit 22 ;;
+esac
+FALLBACKCURL
+  actual=$(PLUGIN_ROOT="${_PLUGIN_ROOT}" PLUGIN_DATA="${_PLUGIN_DATA}" \
+    PATH="${_FAKE_CURL_DIR}:${PATH}" bash "${_SCRIPT_DIR}/run" version) || exit 1
+  if [ "$actual" != upgraded ]; then
+    echo "  FAIL: an unreleased manifest should run the resolved cached fallback"
+    exit 1
+  fi
+  # run.cmd writes CRLF when creating the shared fallback marker.
+  printf 'v0.0.2\r\n' > "${_PLUGIN_DATA}/bin/lumen-0.0.3-windows-amd64.exe.fallback"
+  printf '%s\n' '#!/usr/bin/env bash' 'touch "$CURL_CALLED"' 'exit 22' > "${_FAKE_CURL_DIR}/curl"
+  actual=$(PLUGIN_ROOT="${_PLUGIN_ROOT}" PLUGIN_DATA="${_PLUGIN_DATA}" \
+    PATH="${_FAKE_CURL_DIR}:${PATH}" CURL_CALLED="${_FAKE_CURL_DIR}/called" \
+    bash "${_SCRIPT_DIR}/run" version) || exit 1
+  if [ "$actual" != upgraded ] || [ -e "${_FAKE_CURL_DIR}/called" ]; then
+    echo "  FAIL: the resolved fallback should work offline for the same manifest"
+    exit 1
+  fi
+  echo "  PASS: a cached fallback stays usable offline for the same manifest"
+
+  fallback="${_PLUGIN_DATA}/bin/lumen-0.0.3-windows-amd64.exe.fallback"
+  touch -t 200001010000 "$fallback"
+  actual=$(PLUGIN_ROOT="${_PLUGIN_ROOT}" PLUGIN_DATA="${_PLUGIN_DATA}" \
+    PATH="${_FAKE_CURL_DIR}:${PATH}" CURL_CALLED="${_FAKE_CURL_DIR}/called" \
+    bash "${_SCRIPT_DIR}/run" version) || exit 1
+  if [ "$actual" != upgraded ] || [ ! -e "${_FAKE_CURL_DIR}/called" ]; then
+    echo "  FAIL: an expired fallback should retry the requested release and still work offline"
+    exit 1
+  fi
+  rm "${_FAKE_CURL_DIR}/called"
+  actual=$(PLUGIN_ROOT="${_PLUGIN_ROOT}" PLUGIN_DATA="${_PLUGIN_DATA}" \
+    PATH="${_FAKE_CURL_DIR}:${PATH}" CURL_CALLED="${_FAKE_CURL_DIR}/called" \
+    bash "${_SCRIPT_DIR}/run" version) || exit 1
+  if [ "$actual" != upgraded ] || [ -e "${_FAKE_CURL_DIR}/called" ]; then
+    echo "  FAIL: a failed refresh should still defer the next download attempt"
+    exit 1
+  fi
+
+  cat > "${_FAKE_CURL_DIR}/curl" <<'RELEASECURL'
+#!/usr/bin/env bash
+case " $* " in
+  *" https://github.com/ory/lumen/releases/download/v0.0.3/lumen-0.0.3-windows-amd64.exe "*) ;;
+  *) exit 22 ;;
+esac
+while [ "$#" -gt 1 ]; do
+  if [ "$1" = -o ]; then
+    printf '%s\n' '#!/usr/bin/env bash' 'echo promoted' > "$2"
+    exit 0
+  fi
+  shift
+done
+exit 22
+RELEASECURL
+  touch -t 200001010000 "$fallback"
+  actual=$(PLUGIN_ROOT="${_PLUGIN_ROOT}" PLUGIN_DATA="${_PLUGIN_DATA}" \
+    PATH="${_FAKE_CURL_DIR}:${PATH}" bash "${_SCRIPT_DIR}/run" version) || exit 1
+  if [ "$actual" != promoted ]; then
+    echo "  FAIL: an expired fallback should be replaced by the newly published requested release"
+    exit 1
+  fi
+  echo "  PASS: expired fallback retries once, stays runnable offline, and yields to the requested release"
 ) && PASS=$((PASS + 1)) || FAIL=$((FAIL + 1))
 
 echo ""
@@ -325,7 +447,10 @@ echo "=== stdio first-install MCP handshake test ==="
     aarch64) _ARCH="arm64" ;;
     *)       _ARCH="$_ARCH_RAW" ;;
   esac
-  _EXPECTED_BINARY="${_TMPROOT}/bin/lumen-${_OS}-${_ARCH}"
+  case "$_OS" in
+    mingw*|msys*|cygwin*|windows*) _EXPECTED_BINARY="${_TMPROOT}/bin/lumen-0.0.1-windows-amd64.exe" ;;
+    *) _EXPECTED_BINARY="${_TMPROOT}/bin/lumen-0.0.1-${_OS}-${_ARCH}" ;;
+  esac
 
   _MOCK_BIN="${_MOCK_BIN_DIR}/mock_lumen"
   if ! (cd "${_REPO_ROOT}" && CGO_ENABLED=0 go build -o "${_MOCK_BIN}" ./scripts/testdata/mock_mcp_server) >"${_TMPROOT}/mock_build.log" 2>&1; then
